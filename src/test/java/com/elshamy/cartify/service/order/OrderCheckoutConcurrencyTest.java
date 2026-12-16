@@ -248,7 +248,7 @@ class OrderCheckoutConcurrencyTest {
                 jdbcTemplate.update("DELETE FROM order_items WHERE order_id IN "
                         + "(SELECT id FROM orders WHERE user_id IN (" + placeholders + "))", ids);
                 jdbcTemplate.update("DELETE FROM orders WHERE user_id IN (" + placeholders + ")", ids);
-                jdbcTemplate.update("DELETE FROM cart_items WHERE cart_id IN "
+                jdbcTemplate.update("DELETE FROM cart_item WHERE cart_id IN "
                         + "(SELECT id FROM carts WHERE user_id IN (" + placeholders + "))", ids);
                 jdbcTemplate.update("DELETE FROM carts WHERE user_id IN (" + placeholders + ")", ids);
                 jdbcTemplate.update("DELETE FROM addresses WHERE user_id IN (" + placeholders + ")", ids);
