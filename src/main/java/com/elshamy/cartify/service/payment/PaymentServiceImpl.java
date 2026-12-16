@@ -11,41 +11,78 @@ import com.elshamy.cartify.repository.OrderRepository;
 import com.elshamy.cartify.repository.PaymentRepository;
 import com.elshamy.cartify.service.order.IOrderService;
 import com.elshamy.cartify.service.payment.strategy.PaymentStrategy;
-import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 @Service
-@RequiredArgsConstructor
 public class PaymentServiceImpl implements IPaymentService {
 
     private final PaymentRepository paymentRepository;
     private final OrderRepository orderRepository;
     private final IOrderService orderService;
     private final List<PaymentStrategy> paymentStrategies;
+    private final TransactionTemplate transactionTemplate;
 
     @Value("${application.payment.webhook-secret}")
     private String expectedWebhookSecret;
 
+    public PaymentServiceImpl(
+            PaymentRepository paymentRepository,
+            OrderRepository orderRepository,
+            IOrderService orderService,
+            List<PaymentStrategy> paymentStrategies,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.paymentRepository = paymentRepository;
+        this.orderRepository = orderRepository;
+        this.orderService = orderService;
+        this.paymentStrategies = paymentStrategies;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+    }
+
+    /**
+     * Idempotent payment initiation.
+     *
+     * <p>The lookup alone cannot make this safe: two requests carrying the same
+     * idempotency key can both read "no payment yet" before either one inserts. The
+     * database's unique index on {@code payments.idempotency_key} is what actually
+     * decides the race, so the losing insert is caught here and answered with the
+     * payment the winning request created, exactly as if it had found it in the
+     * lookup. The write runs inside its own transaction because a failed insert
+     * poisons it: the recovery read needs a fresh one.</p>
+     */
     @Override
-    @Transactional
     public PaymentDTO.PaymentResponse initiatePayment(Long userId, PaymentDTO.InitiatePaymentRequest request) {
-
-        Optional<Payment> existingPayment = paymentRepository.findByIdempotencyKey(request.idempotencyKey());
-        if (existingPayment.isPresent()) {
-            Payment payment = existingPayment.get();
-            if (!payment.getOrder().getUser().getId().equals(userId)) {
-                throw new AccessDeniedException("Idempotency key belongs to another user");
+        try {
+            return transactionTemplate.execute(status -> initiatePaymentInTransaction(userId, request));
+        } catch (DataIntegrityViolationException duplicateIdempotencyKey) {
+            // PostgreSQL only reports the unique violation after the winner's transaction
+            // has committed, so the payment it wrote is visible to this read.
+            PaymentDTO.PaymentResponse winner = transactionTemplate.execute(
+                    status -> findExistingPayment(userId, request.idempotencyKey()));
+            if (winner == null) {
+                throw duplicateIdempotencyKey;
             }
-            return PaymentDTO.PaymentResponse.from(payment);
+            return winner;
         }
+    }
 
+    private PaymentDTO.PaymentResponse initiatePaymentInTransaction(
+            Long userId,
+            PaymentDTO.InitiatePaymentRequest request
+    ) {
+        PaymentDTO.PaymentResponse existingPayment = findExistingPayment(userId, request.idempotencyKey());
+        if (existingPayment != null) {
+            return existingPayment;
+        }
 
         Order order = orderRepository.findByIdAndUserId(request.orderId(), userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Order not found with id: " + request.orderId()));
@@ -74,9 +111,22 @@ public class PaymentServiceImpl implements IPaymentService {
         strategy.process(payment);
 
         orderRepository.save(order);
-        Payment savedPayment = paymentRepository.save(payment);
+        // Flushed here rather than at commit so a lost idempotency race surfaces as a
+        // DataIntegrityViolationException this method can recover from.
+        Payment savedPayment = paymentRepository.saveAndFlush(payment);
 
         return PaymentDTO.PaymentResponse.from(savedPayment);
+    }
+
+    private PaymentDTO.PaymentResponse findExistingPayment(Long userId, String idempotencyKey) {
+        return paymentRepository.findByIdempotencyKey(idempotencyKey)
+                .map(payment -> {
+                    if (!payment.getOrder().getUser().getId().equals(userId)) {
+                        throw new AccessDeniedException("Idempotency key belongs to another user");
+                    }
+                    return PaymentDTO.PaymentResponse.from(payment);
+                })
+                .orElse(null);
     }
 
     @Override

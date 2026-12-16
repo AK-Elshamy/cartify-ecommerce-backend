@@ -16,6 +16,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -47,7 +48,8 @@ class PaymentServiceImplTest {
                 paymentRepository,
                 orderRepository,
                 orderService,
-                List.of(new CardPaymentStrategy(), new CashOnDeliveryStrategy())
+                List.of(new CardPaymentStrategy(), new CashOnDeliveryStrategy()),
+                mock(PlatformTransactionManager.class)
         );
         ReflectionTestUtils.setField(paymentService, "expectedWebhookSecret", WEBHOOK_SECRET);
 
@@ -70,7 +72,7 @@ class PaymentServiceImplTest {
 
         when(paymentRepository.findByIdempotencyKey("idem-key-1")).thenReturn(Optional.empty());
         when(orderRepository.findByIdAndUserId(10L, 1L)).thenReturn(Optional.of(order));
-        when(paymentRepository.save(any(Payment.class))).thenAnswer(inv -> {
+        when(paymentRepository.saveAndFlush(any(Payment.class))).thenAnswer(inv -> {
             Payment p = inv.getArgument(0);
             p.setId(50L);
             return p;
@@ -82,7 +84,7 @@ class PaymentServiceImplTest {
         assertThat(response.status()).isEqualTo(PaymentStatus.PENDING);
         assertThat(response.orderStatus()).isEqualTo(OrderStatus.PENDING);
         assertThat(response.paymentUrl()).startsWith("https://checkout.cartify-pay.local/pay/TXN-");
-        verify(paymentRepository).save(any(Payment.class));
+        verify(paymentRepository).saveAndFlush(any(Payment.class));
     }
 
     @Test
@@ -105,7 +107,7 @@ class PaymentServiceImplTest {
 
         assertThat(response.id()).isEqualTo(50L);
         assertThat(response.transactionReference()).isEqualTo("TXN-EXISTING123");
-        verify(paymentRepository, never()).save(any());
+        verify(paymentRepository, never()).saveAndFlush(any());
         verify(orderRepository, never()).findByIdAndUserId(any(), any());
     }
 
